@@ -197,9 +197,53 @@ def test_legmods_prediction_uses_learned_m(simple_data: Data) -> None:
         assert torch.allclose(x_full, x_m)
 
 
+def test_legmods_lazy_data_trains_like_materialized(simple_data: Data) -> None:
+    # the lazy augmented response gives the same losses and gradients as the
+    # materialized one, so fitting with it gives the same result
+
+    theta_init = torch.tensor(
+        [simple_data.response[:, 0].square().mean().log(), 0.3, 0.0, 0.0, 0.1, -1.0]
+    )
+    lazy_data = Data.new(
+        simple_data.locs,
+        simple_data.response,
+        simple_data.conditioning_sets,
+        lazy=True,
+    )
+
+    tm = SimpleTM(simple_data, theta_init.clone(), False, smooth=1.5, nug_mult=4.0)
+    tm_lazy = SimpleTM(lazy_data, theta_init.clone(), False, smooth=1.5, nug_mult=4.0)
+
+    nlocs = simple_data.response.shape[1]
+    for batch_idx in [None, torch.arange(0, nlocs, 3)]:
+        loss = tm(batch_idx)
+        loss.backward()
+        loss_lazy = tm_lazy(batch_idx)
+        loss_lazy.backward()
+        assert torch.allclose(loss, loss_lazy)
+        for p, p_lazy in zip(tm.parameters(), tm_lazy.parameters()):
+            # gpytorch's own lengthscale is not used and has no gradient
+            if p.grad is not None:
+                assert p_lazy.grad is not None
+                assert torch.allclose(p.grad, p_lazy.grad)
+        tm.zero_grad()
+        tm_lazy.zero_grad()
+
+    # fit() records the loss on all locations block-wise
+    with torch.no_grad():
+        assert tm_lazy._full_loss(block_size=7) == pytest.approx(float(tm()), rel=1e-6)
+
+    torch.manual_seed(0)
+    res = tm.fit(20, 0.1, batch_size=50, silent=True)
+    torch.manual_seed(0)
+    res_lazy = tm_lazy.fit(20, 0.1, batch_size=50, silent=True)
+    assert np.allclose(res.losses, res_lazy.losses)
+
+
+@pytest.mark.parametrize("lazy", [False, True])
 @pytest.mark.parametrize("block_size", [1, 7])
 def test_legmods_blocked_score_matches_unblocked(
-    simple_data: Data, block_size: int
+    simple_data: Data, block_size: int, lazy: bool
 ) -> None:
     # computing the kernel for a few locations at a time does not change the scores
     # (up to float32 rounding)
@@ -208,17 +252,27 @@ def test_legmods_blocked_score_matches_unblocked(
         [simple_data.response[:, 0].square().mean().log(), 0.3, 0.0, 0.0, 0.1, -1.0]
     )
     nlocs = simple_data.response.shape[1]
+    data = Data.new(
+        simple_data.locs,
+        simple_data.response,
+        simple_data.conditioning_sets,
+        lazy=lazy,
+    )
+
     tm = SimpleTM(simple_data, theta_init, False, smooth=1.5, nug_mult=4.0)
+    tm_blocked = SimpleTM(data, theta_init, False, smooth=1.5, nug_mult=4.0)
 
     obs = simple_data.response[:3, :]
     x_fix = simple_data.response[0, :5]
     with torch.no_grad():
         lp = tm.log_prob_contributions(obs, block_size=nlocs)
-        lp_blocked = tm.log_prob_contributions(obs, block_size=block_size)
+        lp_blocked = tm_blocked.log_prob_contributions(obs, block_size=block_size)
         assert torch.allclose(lp, lp_blocked, atol=1e-5)
 
         score = tm.score(obs[1], x_fix, last_ind=50, block_size=nlocs)
-        score_blocked = tm.score(obs[1], x_fix, last_ind=50, block_size=block_size)
+        score_blocked = tm_blocked.score(
+            obs[1], x_fix, last_ind=50, block_size=block_size
+        )
         assert torch.allclose(score, score_blocked, atol=1e-5)
 
 

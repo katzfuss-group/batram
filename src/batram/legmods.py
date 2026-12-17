@@ -112,6 +112,38 @@ def kernel_fun(X1, theta, sigma, smooth, nuggetMean=None, X2=None):
     return (lin + nonlin).div(nuggetMean)
 
 
+class LazyAugmentedResponse:
+    """Augmented response that is computed on demand.
+
+    Stands in for the ``(n, N, m + 1)`` tensor ``Data.augmented_response``
+    without storing it. Only the requested locations are ever held in
+    memory.
+
+    Created by ``Data.new(..., lazy=True)``.
+    """
+
+    def __init__(self, response: torch.Tensor, conditioning_set: torch.Tensor):
+        nlocs = conditioning_set.shape[0]
+        self.response = response
+        self.ecs = torch.hstack([torch.arange(nlocs).reshape(-1, 1), conditioning_set])
+        self.shape = torch.Size((response.shape[0], nlocs, self.ecs.shape[1]))
+        self.dtype = response.dtype
+
+    def __getitem__(self, key) -> torch.Tensor:
+        if not (
+            isinstance(key, tuple)
+            and len(key) == 3
+            and key[0] == slice(None)
+            and key[2] == slice(None)
+        ):
+            raise TypeError(
+                "LazyAugmentedResponse only supports indexing of the form "
+                f"[:, idx, :], got {key!r}."
+            )
+        ecs = self.ecs[key[1]]
+        return torch.where(ecs == -1, torch.nan, self.response[:, ecs])
+
+
 @dataclass
 class Data:
     """Data class
@@ -132,7 +164,8 @@ class Data:
 
     augmented_response
         Augmented response of the data. Shape (n, N, m + 1). nan indicates no
-        conditioning.
+        conditioning. A `LazyAugmentedResponse` if the object was created with
+        `Data.new(..., lazy=True)`.
 
     conditioning_sets
         Conditioning sets of the data. Shape (N, m)
@@ -140,15 +173,21 @@ class Data:
 
     locs: torch.Tensor
     response: torch.Tensor
-    augmented_response: torch.Tensor
+    augmented_response: torch.Tensor | LazyAugmentedResponse
     conditioning_sets: torch.Tensor
 
     @staticmethod
-    def new(locs, response, conditioning_set):
-        """Creates a new data object."""
-        nlocs = locs.shape[0]
-        ecs = torch.hstack([torch.arange(nlocs).reshape(-1, 1), conditioning_set])
-        augmented_response = torch.where(ecs == -1, torch.nan, response[:, ecs])
+    def new(locs, response, conditioning_set, lazy: bool = False):
+        """Creates a new data object.
+
+        With ``lazy=True`` the augmented response (n, N, m + 1) is not stored
+        but computed for the locations a model asks for. This saves memory
+        for large data sets and gives the same results.
+        """
+        lazy_response = LazyAugmentedResponse(response, conditioning_set)
+        augmented_response: torch.Tensor | LazyAugmentedResponse = (
+            lazy_response if lazy else lazy_response[:, :, :]
+        )
 
         return Data(locs, response, augmented_response, conditioning_set)
 
@@ -553,8 +592,8 @@ class _LocationPreCalc(NamedTuple):
 
 
 def default_block_size(n: int, max_entries: int = 2**22, min_size: int = 8) -> int:
-    """Default number of locations per block in `SimpleTM.score`,
-    `SimpleTM.log_prob_contributions` and `SimpleTM.cond_sample`.
+    """Default number of locations per block in scoring, sampling and the
+    full-data losses recorded by `SimpleTM.fit`.
 
     Chosen so that one block's ``(block_size, n, n)`` tensor has about
     ``max_entries`` entries (32 MB in float64), where ``n`` is the number of
@@ -672,6 +711,28 @@ class SimpleTM(torch.nn.Module):
 
         loss = -aug_data.data_size / aug_data.batch_size * intloglik.sum()
         return loss
+
+    @torch.no_grad()
+    def _full_loss(
+        self, data: None | Data = None, block_size: int | None = None
+    ) -> float:
+        """The value of ``self(data=data)``, computed without gradients for one
+        block of locations at a time, which bounds the memory use."""
+        if data is None:
+            data = self.data
+        n, nlocs = data.response.shape
+        if block_size is None:
+            block_size = default_block_size(n)
+
+        scales = compute_scale(data.locs, data.conditioning_sets)
+        loglik = 0.0
+        for lo in range(0, nlocs, block_size):
+            batch_idx = torch.arange(lo, min(lo + block_size, nlocs))
+            aug_data = self.augment_data(data, batch_idx, scales)
+            nugget = self.nugget(aug_data)
+            kernel_result = self.kernel(aug_data, nugget)
+            loglik += float(self.intloglik(aug_data, kernel_result).sum())
+        return -loglik
 
     # inference_mode removes additional overhead compared to no_grad
     @torch.inference_mode(mode=True)
@@ -855,10 +916,12 @@ class SimpleTM(torch.nn.Module):
                 f"Batch size {batch_size} is larger than data size {data_size}."
             )
 
-        losses: list[float] = [self().item()]
+        # losses on all locations are only recorded, so they are computed
+        # without gradients and block-wise
+        losses: list[float] = [self._full_loss()]
 
         test_losses: list[float] = (
-            [] if test_data is None else [self(data=test_data).item()]
+            [] if test_data is None else [self._full_loss(test_data)]
         )
         parameters = [
             {k: np.copy(v.detach().numpy()) for k, v in self.named_parameters()}
@@ -899,8 +962,7 @@ class SimpleTM(torch.nn.Module):
             desc = f"Train Loss: {losses[-1]:.3f}"
             # validate
             if test_data is not None:
-                with torch.no_grad():
-                    test_losses.append(self(data=test_data).item())
+                test_losses.append(self._full_loss(test_data))
                 desc += f", Test Loss: {test_losses[-1]:.3f}"
 
             # store parameters and values
